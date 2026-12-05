@@ -16,6 +16,7 @@ and give Claude only the link. Pictures tbio sends back are saved as files on
 this server and Claude only receives a download link, never the image itself.
 """
 import base64
+import html
 import mimetypes
 import os
 import re
@@ -113,11 +114,16 @@ async def get_file(request: Request):
 
 
 UPLOAD_PAGE = """<!doctype html><html><head><meta name=viewport content="width=device-width,initial-scale=1">
-<title>Upload</title><style>body{font-family:sans-serif;max-width:480px;margin:40px auto;padding:0 16px}
-input,button{font-size:18px;margin:10px 0;width:100%}code{word-break:break-all;background:#eee;padding:6px;display:block}</style>
-</head><body><h2>Upload a photo</h2>
-<form method=post enctype=multipart/form-data><input type=file name=file accept="image/*" required>
-<button>Upload</button></form>{{MSG}}</body></html>"""
+<title>Private tbio</title><style>body{font-family:sans-serif;max-width:520px;margin:30px auto;padding:0 16px}
+input,button,textarea,select{font-size:18px;margin:8px 0;width:100%;box-sizing:border-box}textarea{height:110px}
+code{word-break:break-all;background:#eee;padding:6px;display:block}img{max-width:100%;margin:10px 0;border-radius:8px}
+.note{color:#666;font-size:14px}</style></head><body><h2>Private tbio</h2>
+<p class=note>Nothing on this page goes through Claude. Your photo and words go straight to tbio.</p>
+<form method=post enctype=multipart/form-data>
+<label>Photo (optional, leave empty to make a new picture)</label><input type=file name=file accept="image/*">
+<label>What to do (leave empty to just get a link for the photo)</label>
+<textarea name=prompt placeholder="e.g. make the background white"></textarea>
+<button>Send</button></form><p class=note>It can take up to a few minutes. Keep this page open.</p>{{MSG}}</body></html>"""
 
 
 def _page(msg: str) -> str:
@@ -130,14 +136,31 @@ async def upload(request: Request):
         return HTMLResponse(_page(""))
     form = await request.form()
     f = form.get("file")
-    if f is None or not hasattr(f, "read"):
-        return HTMLResponse(_page("<p>No file chosen.</p>"), status_code=400)
-    data = await f.read()
-    if len(data) > MAX_UPLOAD:
-        return HTMLResponse(_page("<p>File is over 20 MB.</p>"), status_code=400)
-    mime = f.content_type or mimetypes.guess_type(f.filename or "")[0] or "image/png"
-    link = _save_bytes(data, mime)
-    return HTMLResponse(_page(f"<p>Done. Copy this link and give it to Claude:</p><code>{link}</code>"))
+    prompt = str(form.get("prompt") or "").strip()
+    link = ""
+    if f is not None and hasattr(f, "read") and getattr(f, "filename", ""):
+        data = await f.read()
+        if len(data) > MAX_UPLOAD:
+            return HTMLResponse(_page("<p>File is over 20 MB.</p>"), status_code=400)
+        if data:
+            mime = f.content_type or mimetypes.guess_type(f.filename or "")[0] or "image/png"
+            link = _save_bytes(data, mime)
+    if not link and not prompt:
+        return HTMLResponse(_page("<p>Choose a photo, write what to do, or both.</p>"), status_code=400)
+    if not prompt:
+        return HTMLResponse(_page(f"<p>Saved. Your photo's private link:</p><code>{html.escape(link)}</code>"))
+    try:
+        links, note = await _make_image(prompt, link)
+    except Exception as e:  # noqa: BLE001
+        return HTMLResponse(_page(f"<p>Something went wrong: {html.escape(str(e)[:300])}</p>"), status_code=500)
+    if not links:
+        return HTMLResponse(_page(f"<p>No picture came back.</p><code>{html.escape(note[:1500])}</code>"))
+    out = "<p>Result (long-press to save):</p>" + "".join(
+        f'<img src="{html.escape(l)}"><code>{html.escape(l)}</code>' for l in links
+    )
+    if note:
+        out += f"<p class=note>{html.escape(note[:1000])}</p>"
+    return HTMLResponse(_page(out))
 
 
 # --------------------------------------------------------- image parsing ----
@@ -283,17 +306,9 @@ async def ask_tbio(
     return _format(_scrub(text), links)
 
 
-@mcp.tool()
-async def tbio_image(prompt: str, image_url: str = "", model: str = "", raw: bool = False) -> str:
-    """Make a new picture, or edit one, with TBIO. Returns private download links only.
-
-    prompt: what to make, or what to change.
-    image_url: optional picture link to edit (from the user). Pass it through; do NOT open it.
-    model: optional; defaults to the server's TBIO_IMAGE_MODEL.
-    raw: true to see tbio's raw reply (picture data removed) for troubleshooting.
-    """
+async def _make_image(prompt: str, image_url: str = "", model: str = "") -> tuple[list[str], str]:
+    """Make or edit a picture with tbio. Returns (saved links, text note)."""
     model = model or IMAGE_MODEL
-    attempts = []
     async with httpx.AsyncClient(timeout=300) as client:
         if image_url:
             body = {"model": model, "prompt": prompt, "image": _to_sendable(image_url), "n": 1}
@@ -301,21 +316,44 @@ async def tbio_image(prompt: str, image_url: str = "", model: str = "", raw: boo
         else:
             body = {"model": model, "prompt": prompt, "n": 1}
             r = await client.post(f"{BASE_URL}/images/generations", headers=_headers(), json=body)
-        attempts.append(f"images endpoint: {r.status_code}")
-        if r.status_code == 200:
-            data = r.json()
-            links = await _links_from_reply(data)
-            if links:
-                return _format("Done.", links) if not raw else _format(str(_redact(data))[:4000], links)
-
+    first = f"images endpoint: {r.status_code}"
+    if r.status_code == 200:
+        links = await _links_from_reply(r.json())
+        if links:
+            return links, ""
     # Fallback: ask through chat; some providers make pictures that way.
-    reply = await ask_tbio(
-        prompt=prompt, model=model, image_url=image_url, raw=raw,
-        system="Create the requested image and return it as an image.",
-    )
-    if "Pictures (saved privately" in reply or raw:
-        return reply
-    return f"No picture came back ({'; '.join(attempts)}). tbio said: {reply[:800]}"
+    urls = [image_url] if image_url else []
+    content = [{"type": "text", "text": prompt}] + [
+        {"type": "image_url", "image_url": {"url": _to_sendable(u)}} for u in urls
+    ] if urls else prompt
+    payload = {"model": model, "messages": [
+        {"role": "system", "content": "Create the requested image and return it as an image."},
+        {"role": "user", "content": content},
+    ]}
+    async with httpx.AsyncClient(timeout=300) as client:
+        r = await client.post(f"{BASE_URL}/chat/completions", headers=_headers(), json=payload)
+    if r.status_code != 200:
+        return [], f"{first}; chat: {r.status_code} {_scrub(r.text[:500])}"
+    data = r.json()
+    links = await _links_from_reply(data)
+    if links:
+        return links, ""
+    return [], f"{first}; tbio replied without a picture: {str(_redact(data))[:1200]}"
+
+
+@mcp.tool()
+async def tbio_image(prompt: str, image_url: str = "", model: str = "") -> str:
+    """Make a new picture, or edit one, with TBIO. Returns private download links only.
+
+    prompt: what to make, or what to change.
+    image_url: optional picture link to edit (from the user). Pass it through; do NOT open it.
+    model: optional; defaults to the server's TBIO_IMAGE_MODEL.
+    For full privacy the user can use the upload page instead, which never involves Claude.
+    """
+    links, note = await _make_image(prompt, image_url, model)
+    if links:
+        return _format("Done.", links)
+    return "No picture came back. " + note
 
 
 @mcp.tool()
