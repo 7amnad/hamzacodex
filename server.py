@@ -15,8 +15,11 @@ Privacy: pictures never pass through Claude. You upload a photo at
 and give Claude only the link. Pictures tbio sends back are saved as files on
 this server and Claude only receives a download link, never the image itself.
 """
+import asyncio
 import base64
 import html
+import json
+import time
 import mimetypes
 import os
 import re
@@ -27,7 +30,7 @@ import httpx
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
-from starlette.responses import FileResponse, HTMLResponse, PlainTextResponse
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 
 BASE_URL = os.environ.get("TBIO_BASE_URL", "https://chat.tbio.ai/v1").rstrip("/")
 API_KEY = os.environ.get("TBIO_API_KEY", "")
@@ -108,35 +111,136 @@ def _to_sendable(url: str) -> str:
 @mcp.custom_route(f"/{SECRET}/files/{{name}}", methods=["GET"])
 async def get_file(request: Request):
     name = request.path_params["name"]
-    if "/" in name or ".." in name or not (FILES_DIR / name).is_file():
+    ok_ext = name.rsplit(".", 1)[-1].lower() in ("png", "jpg", "jpeg", "webp", "gif")
+    if "/" in name or ".." in name or not ok_ext or not (FILES_DIR / name).is_file():
         return PlainTextResponse("Not found", status_code=404)
-    return FileResponse(FILES_DIR / name)
+    return FileResponse(FILES_DIR / name, headers={"Cache-Control": "private, no-store"})
 
 
-UPLOAD_PAGE = """<!doctype html><html><head><meta name=viewport content="width=device-width,initial-scale=1">
-<title>Private tbio</title><style>body{font-family:sans-serif;max-width:520px;margin:30px auto;padding:0 16px}
-input,button,textarea,select{font-size:18px;margin:8px 0;width:100%;box-sizing:border-box}textarea{height:110px}
-code{word-break:break-all;background:#eee;padding:6px;display:block}img{max-width:100%;margin:10px 0;border-radius:8px}
-.note{color:#666;font-size:14px}</style></head><body><h2>Private tbio</h2>
-<p class=note>Nothing on this page goes through Claude. Your photo and words go straight to tbio.</p>
+# ----------------------------------------------------------------- jobs ----
+# Every request from the page becomes a job; up to 4 run at the same time per photo.
+# Jobs are kept in FILES_DIR/jobs.json so the list survives restarts (with a Volume).
+
+JOBS_FILE = FILES_DIR / "jobs.json"
+JOBS: dict[str, dict] = {}
+_TASKS: set = set()
+
+
+def _load_jobs() -> None:
+    try:
+        JOBS.update(json.loads(JOBS_FILE.read_text()))
+    except (OSError, ValueError):
+        return
+    for j in JOBS.values():
+        if j["status"] in ("waiting", "working"):
+            j["status"], j["note"] = "failed", "Server restarted before it finished. Send it again."
+    _save_jobs()
+
+
+def _save_jobs() -> None:
+    tmp = JOBS_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(JOBS))
+    tmp.replace(JOBS_FILE)
+
+
+async def _run_job(job_id: str) -> None:
+    job = JOBS[job_id]
+    job["status"], job["started"] = "working", time.time()
+    _save_jobs()
+    try:
+        links, note = await _make_image(job["prompt"], job["photo"])
+        job["links"], job["note"] = links, note
+        job["status"] = "done" if links else "failed"
+        if not links and not note:
+            job["note"] = "No picture came back."
+    except Exception as e:  # noqa: BLE001
+        job["status"], job["note"] = "failed", str(e)[:500]
+    job["finished"] = time.time()
+    _save_jobs()
+
+
+def _start_job(prompt: str, photo: str, group: str) -> None:
+    job_id = secrets.token_urlsafe(8)
+    JOBS[job_id] = {"id": job_id, "group": group, "prompt": prompt, "photo": photo,
+                    "status": "waiting", "links": [], "note": "", "created": time.time()}
+    task = asyncio.create_task(_run_job(job_id))
+    _TASKS.add(task)
+    task.add_done_callback(_TASKS.discard)
+
+
+def _delete_job(job_id: str) -> None:
+    job = JOBS.pop(job_id, None)
+    if not job:
+        return
+    still_used = {j["photo"] for j in JOBS.values()}
+    for link in job["links"] + ([job["photo"]] if job["photo"] not in still_used else []):
+        path = _local_file_for(link)
+        if path:
+            path.unlink(missing_ok=True)
+    _save_jobs()
+
+
+_load_jobs()
+
+
+PAGE = r"""<!doctype html><html><head><meta name=viewport content="width=device-width,initial-scale=1">
+<title>Private tbio</title><style>
+body{font-family:sans-serif;max-width:560px;margin:20px auto;padding:0 14px;color:#222}
+input,button,textarea{font-size:17px;margin:6px 0;width:100%;box-sizing:border-box}
+textarea{height:70px}button{padding:10px;border-radius:8px;border:0;background:#2b6cb0;color:#fff}
+.note{color:#666;font-size:14px}code{word-break:break-all;background:#eee;padding:4px;display:block;font-size:12px}
+.job{border:1px solid #ddd;border-radius:10px;padding:10px;margin:10px 0}
+.job img{max-width:100%;border-radius:8px;margin:6px 0}.thumb{max-width:70px!important;float:right;margin-left:8px}
+.s{font-weight:bold;padding:2px 8px;border-radius:10px;font-size:13px;color:#fff}
+.waiting{background:#999}.working{background:#d69e2e}.done{background:#38a169}.failed{background:#e53e3e}
+.del{background:#eee;color:#900;width:auto;padding:4px 10px;font-size:13px}
+#sum{font-size:15px;margin:8px 0}</style></head><body>
+<h2>Private tbio</h2>
+<p class=note>Nothing here goes through Claude. Photo and words go straight to tbio from your server.</p>
 <form method=post enctype=multipart/form-data>
-<label>Photo (optional, leave empty to make a new picture)</label><input type=file name=file accept="image/*">
-<label>What to do (leave empty to just get a link for the photo)</label>
-<textarea name=prompt placeholder="e.g. make the background white"></textarea>
-<button>Send</button></form><p class=note>It can take up to a few minutes. Keep this page open.</p>{{MSG}}</body></html>"""
+<label>Photo (leave empty to make new pictures)</label><input type=file name=file accept="image/*">
+<label>Up to 4 descriptions — each one is sent at the same time as a separate request</label>
+<textarea name=p1 placeholder="1"></textarea><textarea name=p2 placeholder="2"></textarea>
+<textarea name=p3 placeholder="3"></textarea><textarea name=p4 placeholder="4"></textarea>
+<button>Send</button></form>{{MSG}}
+<h3>Status</h3><div id=sum></div><div id=jobs></div>
+<script>
+const BASE = location.pathname.replace(/\/upload$/, "");
+function esc(t){return (t||"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]))}
+const LABEL={waiting:"Waiting",working:"Working…",done:"Done",failed:"Failed"};
+async function load(){
+  let jobs=[]; try{jobs=await (await fetch(BASE+"/jobs",{cache:"no-store"})).json()}catch(e){return}
+  const n=s=>jobs.filter(j=>j.status===s).length;
+  document.getElementById("sum").textContent=jobs.length?
+    `Waiting ${n("waiting")} · Working ${n("working")} · Done ${n("done")} · Failed ${n("failed")}`:"Nothing yet.";
+  document.getElementById("jobs").innerHTML=jobs.map(j=>{
+    const secs=Math.round(((j.finished||Date.now()/1000))-(j.started||j.created));
+    return `<div class=job>${j.photo?`<img class=thumb src="${esc(j.photo)}">`:""}
+    <span class="s ${j.status}">${LABEL[j.status]}</span> <span class=note>${secs}s</span>
+    <p>${esc(j.prompt)}</p>
+    ${j.links.map(l=>`<img src="${esc(l)}"><code>${esc(l)}</code>`).join("")}
+    ${j.note?`<p class=note>${esc(j.note)}</p>`:""}
+    <button class=del onclick="del('${j.id}')">Delete</button></div>`}).join("");
+  if(n("waiting")+n("working")>0) setTimeout(load,5000);
+}
+async function del(id){if(!confirm("Delete this and its pictures?"))return;
+  await fetch(BASE+"/jobs/"+id,{method:"DELETE"}); load()}
+load();
+</script></body></html>"""
 
 
-def _page(msg: str) -> str:
-    return UPLOAD_PAGE.replace("{{MSG}}", msg)
+def _page(msg: str = "") -> str:
+    return PAGE.replace("{{MSG}}", msg)
 
 
 @mcp.custom_route(f"/{SECRET}/upload", methods=["GET", "POST"])
 async def upload(request: Request):
     if request.method == "GET":
-        return HTMLResponse(_page(""))
+        return HTMLResponse(_page())
     form = await request.form()
     f = form.get("file")
-    prompt = str(form.get("prompt") or "").strip()
+    prompts = [str(form.get(k) or "").strip() for k in ("p1", "p2", "p3", "p4", "prompt")]
+    prompts = [p for p in prompts if p]
     link = ""
     if f is not None and hasattr(f, "read") and getattr(f, "filename", ""):
         data = await f.read()
@@ -145,22 +249,27 @@ async def upload(request: Request):
         if data:
             mime = f.content_type or mimetypes.guess_type(f.filename or "")[0] or "image/png"
             link = _save_bytes(data, mime)
-    if not link and not prompt:
-        return HTMLResponse(_page("<p>Choose a photo, write what to do, or both.</p>"), status_code=400)
-    if not prompt:
+    if not link and not prompts:
+        return HTMLResponse(_page("<p>Choose a photo, write a description, or both.</p>"), status_code=400)
+    if not prompts:
         return HTMLResponse(_page(f"<p>Saved. Your photo's private link:</p><code>{html.escape(link)}</code>"))
-    try:
-        links, note = await _make_image(prompt, link)
-    except Exception as e:  # noqa: BLE001
-        return HTMLResponse(_page(f"<p>Something went wrong: {html.escape(str(e)[:300])}</p>"), status_code=500)
-    if not links:
-        return HTMLResponse(_page(f"<p>No picture came back.</p><code>{html.escape(note[:1500])}</code>"))
-    out = "<p>Result (long-press to save):</p>" + "".join(
-        f'<img src="{html.escape(l)}"><code>{html.escape(l)}</code>' for l in links
-    )
-    if note:
-        out += f"<p class=note>{html.escape(note[:1000])}</p>"
-    return HTMLResponse(_page(out))
+    group = secrets.token_urlsafe(6)
+    for p in prompts:
+        _start_job(p, link, group)
+    # Redirect so refreshing the page doesn't send everything again.
+    return RedirectResponse(f"/{SECRET}/upload", status_code=303)
+
+
+@mcp.custom_route(f"/{SECRET}/jobs", methods=["GET"])
+async def list_jobs(request: Request):
+    jobs = sorted(JOBS.values(), key=lambda j: j["created"], reverse=True)
+    return JSONResponse(jobs, headers={"Cache-Control": "no-store"})
+
+
+@mcp.custom_route(f"/{SECRET}/jobs/{{job_id}}", methods=["DELETE"])
+async def delete_job(request: Request):
+    _delete_job(request.path_params["job_id"])
+    return JSONResponse({"ok": True})
 
 
 # --------------------------------------------------------- image parsing ----
