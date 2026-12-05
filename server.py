@@ -276,6 +276,8 @@ async def delete_job(request: Request):
 
 DATA_URI_RE = re.compile(r"data:(image/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)")
 MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\((https?://[^)\s]+)\)")
+URL_IMAGE_RE = re.compile(r"https?://[^\s\"'<>)\]]+?\.(?:png|jpe?g|webp|gif)(?:\?[^\s\"'<>)\]]*)?", re.I)
+THINK_RE = re.compile(r"<think>.*?(</think>|$)", re.S)
 
 
 async def _store_image_ref(ref: str, client: httpx.AsyncClient) -> str:
@@ -313,6 +315,7 @@ def _collect_refs(obj, refs: list) -> None:
     elif isinstance(obj, str):
         refs.extend(m.group(0) for m in DATA_URI_RE.finditer(obj))
         refs.extend(MD_IMAGE_RE.findall(obj))
+        refs.extend(u for u in URL_IMAGE_RE.findall(THINK_RE.sub("", obj)) if FILES_PREFIX not in u)
 
 
 def _scrub(text: str) -> str:
@@ -412,7 +415,30 @@ async def ask_tbio(
             text = " ".join(p.get("text", "") for p in text if isinstance(p, dict))
     except (KeyError, IndexError, TypeError):
         return _format(f"Unexpected TBIO reply: {str(_redact(data))[:800]}", links)
-    return _format(_scrub(text), links)
+    return _format(_scrub(THINK_RE.sub("", text)), links)
+
+
+def _explain(data) -> str:
+    """Short summary of a reply with no picture: its shape and what came after the thinking."""
+    try:
+        choice = data["choices"][0]
+        msg = choice.get("message", {})
+        content = msg.get("content") or ""
+        if isinstance(content, list):
+            content = " ".join(str(p.get("text", p)) if isinstance(p, dict) else str(p) for p in content)
+        after = _scrub(THINK_RE.sub("", content)).strip()
+        thought = "yes" if "<think>" in content else "no"
+        closed = "yes" if "</think>" in content else "no"
+        tools = [
+            {"name": (t.get("function") or {}).get("name"), "args": str((t.get("function") or {}).get("arguments", ""))[:300]}
+            for t in (msg.get("tool_calls") or [])
+        ]
+        other = {k: str(v)[:200] for k, v in msg.items() if k not in ("content", "role", "tool_calls")}
+        return (f"finish={choice.get('finish_reason')} | top keys={list(data.keys())} | message keys={list(msg.keys())}"
+                f" | thinking={thought}, thinking ended={closed} | tool_calls={tools} | other={other}"
+                f" | text after thinking ({len(after)} chars): {after[-700:] or '(nothing)'}")
+    except Exception:  # noqa: BLE001
+        return str(_redact(data))[:1200]
 
 
 async def _make_image(prompt: str, image_url: str = "", model: str = "") -> tuple[list[str], str]:
@@ -447,7 +473,7 @@ async def _make_image(prompt: str, image_url: str = "", model: str = "") -> tupl
     links = await _links_from_reply(data)
     if links:
         return links, ""
-    return [], f"{first}; tbio replied without a picture: {str(_redact(data))[:1200]}"
+    return [], f"{first}; tbio replied without a picture. " + _explain(data)
 
 
 @mcp.tool()
